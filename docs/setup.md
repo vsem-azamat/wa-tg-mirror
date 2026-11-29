@@ -23,7 +23,7 @@ For the overflow, create a supergroup with topics enabled and add the service bo
 
 `wa-tg-mirror discover -db <file> -qr-png qr.png` shows a QR code (in the terminal, or in a PNG that is rewritten as the code rotates). Scan it in WhatsApp → Settings → Linked devices → Link a device. The command then waits for the chat list and prints the groups with their members, the recent chats and the saved contacts; use it to fill in the configuration. The database file then holds the session and is used by `serve`.
 
-When `serve` starts without a session, it sends the QR code to the owner through the service bot instead, as one message whose picture renews with the code.
+When `serve` starts without a session, it sends the QR code to the owner through the service bot instead, as one message whose picture renews with the code. It waits in that one message until the code is scanned: when a series of codes runs out, a new series is requested at once, and the old message is deleted if its photo cannot be replaced. Once linked, the message is deleted (or, past Telegram's 48-hour limit, marked as no longer valid) and the bot confirms. A login connection that drops or goes silent before its series runs out, and any other connection failure, is retried after a pause that doubles from 5 seconds to 5 minutes. While pairing, the bridge stops only on shutdown, when WhatsApp refuses the client version, or when the device was deleted from the store; a restart then starts over with a fresh device.
 
 The phone must come online at least every 14 days, otherwise WhatsApp unlinks the device.
 
