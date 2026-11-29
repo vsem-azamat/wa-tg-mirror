@@ -80,9 +80,10 @@ func backfill(ctx context.Context, args []string) error {
 
 	// A pairing code or QR series lives while the login socket is open, under three
 	// minutes; when it runs out unused, pairing starts over.
+	qr := rt.service.NewQRMessage(cfg.OwnerID, log)
 	for attempt := 1; ; attempt++ {
 		if *useQR {
-			err = wa.Connect(ctx, rt.cli, sendQR(ctx, log, rt.service, cfg.OwnerID))
+			err = wa.Connect(ctx, rt.cli, sendQR(ctx, log, qr))
 		} else {
 			err = pairByCode(ctx, log, rt, *phone, attempt, notify)
 		}
@@ -97,6 +98,7 @@ func backfill(ctx context.Context, args []string) error {
 		rt.cli.Disconnect()
 	}
 	defer rt.cli.Disconnect()
+	qr.Remove(ctx)
 	notify(fmt.Sprintf("Linked. Waiting for WhatsApp to send %d days of history…", *days))
 
 	if err := hist.wait(ctx); err != nil {

@@ -14,6 +14,7 @@ import (
 	"github.com/mymmrac/telego"
 	qrcode "github.com/skip2/go-qrcode"
 	"go.mau.fi/whatsmeow"
+	wastore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 
@@ -100,11 +101,19 @@ func serve(ctx context.Context, args []string) error {
 		}
 	})
 
-	err = wa.Connect(ctx, cli, sendQR(ctx, log, service, cfg.OwnerID))
+	qr := service.NewQRMessage(cfg.OwnerID, log)
+	fresh := cli.Store.ID == nil
+	err = connectUntilLinked(ctx, log, func(ctx context.Context) error {
+		return wa.Connect(ctx, cli, sendQR(ctx, log, qr))
+	}, sleepCtx)
 	if err != nil {
 		return err
 	}
 	defer cli.Disconnect()
+	if fresh {
+		qr.Remove(ctx)
+		service.Notify(ctx, log, cfg.OwnerID, 0, 0, "WhatsApp linked. The bridge is running.")
+	}
 	log.Info("bridge running", "people", len(cfg.People), "groups", len(cfg.Groups), "overflow", cfg.Overflow != nil)
 
 	var wg sync.WaitGroup
@@ -253,10 +262,9 @@ func (rt *runtime) newClient(ctx context.Context) error {
 
 func (rt *runtime) close() { _ = rt.db.Close() }
 
-// sendQR returns a callback that shows each pairing QR code to the owner, in one
-// message whose photo is replaced as the codes rotate.
-func sendQR(ctx context.Context, log *slog.Logger, bot *tg.Bot, owner int64) func(code string) {
-	msg := bot.NewQRMessage(owner, log)
+// sendQR returns a callback that shows each pairing QR code to the owner in msg,
+// whose photo is replaced as the codes rotate.
+func sendQR(ctx context.Context, log *slog.Logger, msg *tg.QRMessage) func(code string) {
 	return func(code string) {
 		png, err := qrcode.Encode(code, qrcode.Medium, 512)
 		if err != nil {
@@ -264,5 +272,53 @@ func sendQR(ctx context.Context, log *slog.Logger, bot *tg.Bot, owner int64) fun
 			return
 		}
 		msg.Show(ctx, png, "Scan in WhatsApp → Settings → Linked devices → Link a device. The code renews itself every 20 s.")
+	}
+}
+
+// Pauses between failed connection attempts: doubled after each failure, up to the
+// maximum. A QR series that runs out unscanned is not a failure and is renewed at once.
+const (
+	firstConnectPause   = 5 * time.Second
+	longestConnectPause = 5 * time.Minute
+)
+
+// connectUntilLinked calls connect until WhatsApp is connected, so a bridge without
+// a session waits for the QR scan in one process (and one Telegram message) instead
+// of exiting and being restarted. It gives up only when ctx is done, WhatsApp
+// rejects the client version or the device was deleted from the store.
+func connectUntilLinked(ctx context.Context, log *slog.Logger, connect func(context.Context) error, sleep func(context.Context, time.Duration) error) error {
+	pause := firstConnectPause
+	for {
+		err := connect(ctx)
+		switch {
+		case err == nil:
+			return nil
+		case ctx.Err() != nil:
+			return err
+		case errors.Is(err, wa.ErrClientOutdated), errors.Is(err, wastore.ErrDeviceDeleted):
+			// A deleted device cannot connect again; a restart builds a fresh one.
+			return err
+		case errors.Is(err, wa.ErrPairingTimeout):
+			log.Info("QR codes ran out unscanned; requesting new ones")
+			pause = firstConnectPause
+			continue
+		}
+		log.Warn("whatsapp connect failed; retrying", "err", err, "pause", pause)
+		if err := sleep(ctx, pause); err != nil {
+			return err
+		}
+		pause = min(pause*2, longestConnectPause)
+	}
+}
+
+// sleepCtx waits for d or until ctx is done.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
