@@ -12,6 +12,7 @@ One process holds one WhatsApp linked-device session and long-polls every bot.
    - any other chat goes to its overflow topic, created on first use and named after the contact or group; ignored chats are dropped.
 4. Locations and venues, contact cards and polls become native Telegram messages; they take no caption, so a sender's name or a caption goes in a message just before them. A live location shows its first position only; later positions of the same share (within eight hours) are not posted again. vCards over 2048 bytes are sent without the vCard. Polls with more than 12 options list the rest in the message before them. Telegram polls take 2 to 12 options of up to 100 characters.
 5. Media is downloaded and re-uploaded. Files over the Bot API limit of 50 MB arrive as a note, checked against the announced size before downloading. Animated stickers arrive as files.
+6. Albums stay albums. WhatsApp sends an album as an album message announcing the number of photos and videos, then each part pointing at it. The bridge holds the parts and posts them as Telegram albums of up to ten once all announced parts arrived, another message comes to the same chat, no part came for 3 seconds, or a history run ends. Only the first part carries the sender and time stamp; every part keeps its own caption and is linked on its own, so replies, reactions, edits and deletions work per photo. An album Telegram refuses is posted part by part. Sending is serialised per Telegram chat, so a later message never overtakes an album, and albums still held at shutdown are sent before the bridge stops (within 30 seconds).
 6. A reply in WhatsApp becomes a reply to the mirrored Telegram message when it is known.
 7. Delivery recovers where it can:
    - when Telegram limits the rate (429), the call waits as long as Telegram asks and is repeated, which keeps messages in order;
@@ -45,6 +46,7 @@ Only messages from `owner_id` are handled.
 - A person's bot accepts messages in its private chat and sends them to that person. In groups it stays silent; the service bot handles group messages.
 - The service bot sends what you write in a mirrored group to that WhatsApp group, and what you write in an overflow topic to that topic's chat.
 - A reply to a mirrored message becomes a WhatsApp reply that quotes it.
+- An album of photos and videos becomes a WhatsApp album: Telegram delivers its parts as separate messages, so the bridge collects them until none came for 1.5 seconds or another message arrives in the chat, then sends an album message with the counts and each part pointing at it. A reply on the album quotes from its first part. Albums of files or audio are sent part by part, as WhatsApp albums hold only photos and videos.
 - Files over 20 MB cannot be downloaded by bots and are refused. Animated and video stickers are sent as their emoji.
 - Telegram service messages (members added, title changed, topics edited) are not sent on.
 - An edit of your text message is sent as a WhatsApp edit (WhatsApp accepts them for 15 minutes); caption edits are not, and the updates of a live location are not edits.
