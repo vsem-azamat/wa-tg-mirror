@@ -158,7 +158,8 @@ func TestLogoutReason(t *testing.T) {
 		want string
 	}{
 		{"stream error", events.LoggedOut{OnConnect: false, Reason: events.ConnectFailureLoggedOut}, "the linked device was removed (stream error 401 device_removed)"},
-		{"connect failure", events.LoggedOut{OnConnect: true, Reason: events.ConnectFailureMainDeviceGone}, "WhatsApp refused the connection (403: primary device was logged out)"},
+		{"connect failure", events.LoggedOut{OnConnect: true, Reason: events.ConnectFailureMainDeviceGone}, "WhatsApp refused the connection (403: primary device was logged out); the account may be locked or banned"},
+		{"logged out elsewhere", events.LoggedOut{OnConnect: true, Reason: events.ConnectFailureLoggedOut}, "WhatsApp refused the connection (401: logged out from another device)"},
 	}
 	for _, c := range cases {
 		if got := logoutReason(&c.evt); got != c.want {

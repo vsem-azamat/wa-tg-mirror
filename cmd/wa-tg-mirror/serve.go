@@ -332,5 +332,10 @@ func logoutReason(e *events.LoggedOut) string {
 	if !e.OnConnect {
 		return "the linked device was removed (stream error 401 device_removed)"
 	}
-	return fmt.Sprintf("WhatsApp refused the connection (%s)", e.Reason)
+	reason := fmt.Sprintf("WhatsApp refused the connection (%s)", e.Reason)
+	if e.Reason == events.ConnectFailureMainDeviceGone || e.Reason == events.ConnectFailureUnknownLogout {
+		// WhatsApp Web calls these codes LOCKED and BANNED.
+		reason += "; the account may be locked or banned"
+	}
+	return reason
 }

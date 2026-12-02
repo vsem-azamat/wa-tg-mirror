@@ -48,5 +48,5 @@ Telegram allows a bot about 20 messages a minute in a group, so a busy month tak
 
 ## Recovery
 
-- **Logged out** (the device was removed in WhatsApp, or the phone stayed offline for 14 days): the bridge logs the reason, sends it to the owner and exits (a stream error `device_removed` means the device was removed while connected; otherwise WhatsApp's failure code, such as `401` or `403`, is given); on restart it sends a new QR code through the service bot and waits for the scan (see [Setup](setup.md#pairing-whatsapp)).
+- **Logged out** (the device was removed in WhatsApp, or the phone stayed offline for 14 days): the bridge logs the reason, sends it to the owner and exits (a stream error `device_removed` means the device was removed while connected; otherwise WhatsApp's failure code, such as `401`, or `403`/`406`, which may mean the account is locked or banned, is given); on restart it sends a new QR code through the service bot and waits for the scan (see [Setup](setup.md#pairing-whatsapp)).
 - **Moving the session**: stop the bridge, copy the database file with its `-wal` and `-shm` files, start it elsewhere. Never run two bridges on one session.
