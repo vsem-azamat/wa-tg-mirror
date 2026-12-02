@@ -1,9 +1,11 @@
 package tg
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mymmrac/telego"
 	ta "github.com/mymmrac/telego/telegoapi"
@@ -127,5 +129,51 @@ func TestNormalizeReaction(t *testing.T) {
 func TestFullHeaderPutsStampFirst(t *testing.T) {
 	if got := fullHeader(bridge.Outgoing{Stamp: "01.02 03:04", Header: "<b>A</b>"}); got != "<i>🕓 01.02 03:04</i> <b>A</b>" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestRetryNetworkRepeatsTransportErrors(t *testing.T) {
+	calls := 0
+	v, err := retryNetwork(t.Context(), time.Millisecond, func() (int, error) {
+		calls++
+		if calls < 3 {
+			return 0, errors.New("read: connection reset by peer")
+		}
+		return 7, nil
+	})
+	if err != nil || v != 7 || calls != 3 {
+		t.Fatalf("got %d, %v after %d calls; want 7, nil after 3", v, err, calls)
+	}
+}
+
+func TestRetryNetworkGivesUpOnAPIErrorsAndAfterMaxAttempts(t *testing.T) {
+	calls := 0
+	_, err := retryNetwork(t.Context(), time.Millisecond, func() (int, error) {
+		calls++
+		return 0, &ta.Error{ErrorCode: 401, Description: "Unauthorized"}
+	})
+	if err == nil || calls != 1 {
+		t.Fatalf("API error: %v after %d calls; want an error after 1", err, calls)
+	}
+	calls = 0
+	_, err = retryNetwork(t.Context(), time.Millisecond, func() (int, error) {
+		calls++
+		return 0, errors.New("connection reset by peer")
+	})
+	if err == nil || calls != networkAttempts {
+		t.Fatalf("network error: %v after %d calls; want an error after %d", err, calls, networkAttempts)
+	}
+}
+
+func TestRetryNetworkStopsWhenCancelledDuringPause(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	calls := 0
+	_, err := retryNetwork(ctx, time.Hour, func() (int, error) {
+		calls++
+		cancel()
+		return 0, errors.New("connection reset by peer")
+	})
+	if !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatalf("%v after %d calls; want context.Canceled after 1", err, calls)
 	}
 }

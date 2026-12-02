@@ -38,6 +38,9 @@ type Bot struct {
 	http  *http.Client
 }
 
+// getMeTimeout bounds one attempt to read the bot's identity.
+const getMeTimeout = 15 * time.Second
+
 // New connects a bot by token and reads its identity.
 func New(ctx context.Context, log *slog.Logger, token string) (*Bot, error) {
 	api, err := telego.NewBot(token,
@@ -49,7 +52,13 @@ func New(ctx context.Context, log *slog.Logger, token string) (*Bot, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create bot: %w", err)
 	}
-	me, err := api.GetMe(ctx)
+	// Telegram sometimes resets the first connection; a bot that fails here stops the bridge.
+	me, err := retryNetwork(ctx, time.Second, func() (*telego.User, error) {
+		// A hanging connection would otherwise wait out the 90 s read timeout on every attempt.
+		actx, done := context.WithTimeout(ctx, getMeTimeout)
+		defer done()
+		return api.GetMe(actx)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("get bot identity: %w", err)
 	}
