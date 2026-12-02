@@ -68,7 +68,9 @@ func serve(ctx context.Context, args []string) error {
 			b.HandleWhatsApp(hctx, e)
 			done()
 		case *events.LoggedOut:
-			service.Notify(ctx, log, cfg.OwnerID, 0, 0, "WhatsApp logged this bridge out. It will restart and send a new QR code.")
+			reason := logoutReason(e)
+			log.Warn("whatsapp logged out", "reason", reason)
+			service.Notify(ctx, log, cfg.OwnerID, 0, 0, "WhatsApp logged this bridge out: "+reason+". It will restart and send a new QR code.")
 			cancel(errors.New("logged out of WhatsApp"))
 		case *events.Connected:
 			log.Info("whatsapp connected")
@@ -321,4 +323,14 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// logoutReason says why WhatsApp logged the bridge out. A stream error while
+// connected means the linked device was removed, from the phone or by WhatsApp;
+// otherwise WhatsApp refused a connection with a failure code.
+func logoutReason(e *events.LoggedOut) string {
+	if !e.OnConnect {
+		return "the linked device was removed (stream error 401 device_removed)"
+	}
+	return fmt.Sprintf("WhatsApp refused the connection (%s)", e.Reason)
 }
