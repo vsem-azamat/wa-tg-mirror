@@ -30,11 +30,13 @@ func (b *Bridge) handleProtocol(ctx context.Context, chat, sender types.JID, inf
 		return false
 	}
 	target := pm.GetKey().GetID()
-	b.flushHolding(ctx, chat, target)
 	switch pm.GetType() {
 	case waE2E.ProtocolMessage_REVOKE:
-		b.revoked(ctx, chat, target)
+		if !b.dropHeld(chat, target) {
+			b.revoked(ctx, chat, target)
+		}
 	case waE2E.ProtocolMessage_MESSAGE_EDIT:
+		b.flushHolding(ctx, chat, target)
 		b.edited(ctx, chat, sender, info, target, pm.GetEditedMessage())
 	default:
 	}

@@ -232,6 +232,28 @@ func (b *Bridge) flushHolding(ctx context.Context, chat types.JID, id types.Mess
 	}
 }
 
+// dropHeld removes message id of chat from a held album, so a photo deleted for
+// everyone before its album went out is never posted. It reports whether it did.
+func (b *Bridge) dropHeld(chat types.JID, id types.MessageID) bool {
+	b.albumMu.Lock()
+	defer b.albumMu.Unlock()
+	for t, a := range b.albums {
+		for i, m := range a.items {
+			if m.chat == chat && m.info.ID == id {
+				a.items = append(a.items[:i], a.items[i+1:]...)
+				if b.expected[a.key] > 0 {
+					b.expected[a.key]-- // the deleted part was announced too
+				}
+				if len(a.items) == 0 {
+					b.takeAlbum(t)
+				}
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // takeAlbum removes the album held for t. Callers hold albumMu.
 func (b *Bridge) takeAlbum(t target) *album {
 	a := b.albums[t]

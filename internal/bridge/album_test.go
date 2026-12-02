@@ -290,3 +290,20 @@ func TestAnnouncedAlbumWaitsLongerForSlowParts(t *testing.T) {
 		t.Fatalf("albums %v", f.alice.albums)
 	}
 }
+
+func TestDeletedHeldPartIsNeverPosted(t *testing.T) {
+	f := newFixture(t)
+	a := pn(alicePhone)
+	for _, id := range []string{"P1", "P2", "P3"} {
+		f.b.HandleWhatsApp(t.Context(), waAlbumPhoto(id, id, a, a))
+	}
+	f.b.HandleWhatsApp(t.Context(), protocol("R1", waE2E.ProtocolMessage_REVOKE, "P2", a, a, nil))
+	f.b.FlushAlbums(t.Context())
+	var texts []string
+	for _, o := range f.alice.out {
+		texts = append(texts, o.Text)
+	}
+	if strings.Join(texts, ",") != "P1,P3" || len(f.alice.deleted) != 0 {
+		t.Fatalf("sent %v, deleted %v", texts, f.alice.deleted)
+	}
+}
