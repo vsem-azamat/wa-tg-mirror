@@ -1,6 +1,8 @@
 package bridge
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -192,5 +194,54 @@ func waitFor(t *testing.T, cond func() bool) {
 			t.Fatal("timed out")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// albumRefuser is a bot whose albums Telegram refuses.
+type albumRefuser struct{ fakeBot }
+
+func (*albumRefuser) SendAlbum(context.Context, []Outgoing) ([]int, error) {
+	return nil, errors.New("Bad Request: wrong file")
+}
+
+func TestRefusedAlbumIsSentPartByPart(t *testing.T) {
+	f := newFixture(t)
+	refuser := &albumRefuser{fakeBot: fakeBot{id: 2}}
+	f.b.byPhone[alicePhone].bot = refuser
+	a := pn(alicePhone)
+	f.b.HandleWhatsApp(t.Context(), waAlbum("AL", 2, a, a))
+	f.b.HandleWhatsApp(t.Context(), waAlbumPhoto("P1", "", a, a))
+	f.b.HandleWhatsApp(t.Context(), waAlbumPhoto("P2", "", a, a))
+	if got := sentKinds(&refuser.fakeBot); got != "photo,photo" {
+		t.Fatalf("sent %s", got)
+	}
+	if id, err := f.b.store.ByWhatsApp(t.Context(), a.String(), "P2", refuser.ID(), owner); err != nil || id != 2 {
+		t.Fatalf("link of P2: %d %v", id, err)
+	}
+}
+
+func TestCloseSendsHeldAlbumsBothWays(t *testing.T) {
+	f := newFixture(t)
+	a := pn(alicePhone)
+	f.b.HandleWhatsApp(t.Context(), waAlbumPhoto("P1", "", a, a))
+	f.b.HandleWhatsApp(t.Context(), waAlbumPhoto("P2", "", a, a))
+	f.b.HandleTelegram(t.Context(), f.alice, tgPhoto(10, "G", ""))
+	f.b.HandleTelegram(t.Context(), f.alice, tgPhoto(11, "G", ""))
+	f.b.Close(t.Context())
+	if len(f.alice.albums) != 1 || len(f.wa.sent) != 3 {
+		t.Fatalf("albums %v, WhatsApp messages %d", f.alice.albums, len(f.wa.sent))
+	}
+}
+
+func TestLonePartOfATelegramAlbumKeepsItsReply(t *testing.T) {
+	f := newFixture(t)
+	a := pn(alicePhone)
+	f.b.HandleWhatsApp(t.Context(), waText("A1", "question", a, a, false))
+	in := tgPhoto(10, "G", "answer")
+	in.ReplyTo = 1
+	f.b.HandleTelegram(t.Context(), f.alice, in)
+	f.b.Close(t.Context())
+	if len(f.wa.sent) != 1 || f.wa.sent[0].msg.GetImageMessage().GetContextInfo().GetStanzaID() != "A1" {
+		t.Fatalf("sent %v", f.wa.sent)
 	}
 }

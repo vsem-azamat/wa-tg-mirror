@@ -94,6 +94,10 @@ type Bridge struct {
 	albums            map[target]*album
 	expected          map[string]int // album key → announced number of parts
 	tgAlbums          map[target]*telegramAlbum
+	sending           map[target]*sync.Mutex // see lockTarget
+	closed            bool                   // Close ran: timers send nothing more
+	closeBy           time.Time              // Close's deadline, zero before
+	flushing          sync.WaitGroup         // albums sent by timers
 	albumWait         time.Duration
 	telegramAlbumWait time.Duration
 }
@@ -109,6 +113,7 @@ func New(log *slog.Logger, cfg *config.Config, wa WhatsApp, dir Directory, st *s
 		unread: map[string][]pending{}, notified: map[int64]bool{}, lastDay: map[string]string{},
 		lives: map[string]time.Time{}, typing: map[typingKey]*typer{},
 		albums: map[target]*album{}, expected: map[string]int{}, tgAlbums: map[target]*telegramAlbum{},
+		sending:   map[target]*sync.Mutex{},
 		albumWait: albumWait, telegramAlbumWait: telegramAlbumWait,
 	}
 	b.online.window = onlineWindow
@@ -249,6 +254,8 @@ func (b *Bridge) mirror(ctx context.Context, evt *events.Message, history bool) 
 	if history {
 		out.Stamp = info.Timestamp.In(b.loc).Format("02.01 15:04")
 	}
+	unlock := b.lockTarget(targetOf(bot, out))
+	defer unlock()
 	item := mirrored{bot: bot, out: out, chat: chat, sender: sender, info: info, text: c.text, poll: c.poll, history: history}
 	if parent := albumParent(evt); parent != "" && albumKind(out.Kind) {
 		b.addToAlbum(ctx, chat, parent, item)
@@ -545,11 +552,14 @@ func (b *Bridge) HandleTelegram(ctx context.Context, bot Telegram, in Incoming) 
 	if !ok {
 		return problem
 	}
+	t := target{bot: bot.ID(), chat: in.Chat, thread: in.Thread}
+	unlock := b.lockTarget(t)
+	defer unlock()
 	if in.MediaGroup != "" && albumKind(in.Kind) && in.File != nil {
 		b.queueTelegramAlbum(ctx, bot, to, in)
 		return ""
 	}
-	b.flushTelegramAlbum(ctx, target{bot: bot.ID(), chat: in.Chat, thread: in.Thread})
+	b.flushTelegramAlbum(ctx, t)
 	return b.sendOne(ctx, bot, to, in, b.quoteOf(ctx, bot, to, in))
 }
 

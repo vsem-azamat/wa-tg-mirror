@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"mime/multipart"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -261,7 +262,8 @@ func (b *Bot) SendAlbum(ctx context.Context, outs []bridge.Outgoing) ([]int, err
 	msgs, err := retry(ctx, func() ([]telego.Message, error) {
 		media := make([]telego.InputMedia, len(outs))
 		for i, out := range outs {
-			file := tu.FileFromReader(bytes.NewReader(out.Data), fileName(out))
+			// telego attaches uploads by file name: every part needs its own.
+			file := tu.FileFromReader(bytes.NewReader(out.Data), strconv.Itoa(i)+"-"+fileName(out))
 			if out.Kind == bridge.KindPhoto {
 				media[i] = &telego.InputMediaPhoto{Type: telego.MediaTypePhoto, Media: file, Caption: captions[i], ParseMode: telego.ModeHTML}
 			} else {

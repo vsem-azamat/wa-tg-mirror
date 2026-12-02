@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"crypto/rand"
+	"sync"
 	"time"
 
 	"go.mau.fi/whatsmeow/proto/waCommon"
@@ -23,6 +24,11 @@ const (
 	maxAlbum = 10
 	// maxExpected bounds the remembered album sizes whose photos never came.
 	maxExpected = 1000
+	// partTimeout is the time one album part may take to download and upload,
+	// as much as a single message gets.
+	partTimeout = 5 * time.Minute
+	// reportTimeout bounds a note about a failed part.
+	reportTimeout = 30 * time.Second
 )
 
 // albumKind reports whether a message of kind k can be part of an album.
@@ -53,6 +59,49 @@ func targetOf(bot Telegram, out Outgoing) target {
 	return target{bot: bot.ID(), chat: out.Chat, thread: out.Thread}
 }
 
+// lockTarget serialises sending for one target, so a message never overtakes an
+// album that a timer is sending. Callers must not hold albumMu.
+func (b *Bridge) lockTarget(t target) func() {
+	b.albumMu.Lock()
+	mu := b.sending[t]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		b.sending[t] = mu
+	}
+	b.albumMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+// fresh gives one step of an album its own time, whatever is left of the
+// handler's: an album is sent after the handler of its first part returned.
+// Once Close started, no step runs past Close's deadline.
+func (b *Bridge) fresh(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	b.albumMu.Lock()
+	by := b.closeBy
+	b.albumMu.Unlock()
+	if !by.IsZero() {
+		d = min(d, time.Until(by))
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), d)
+}
+
+// afterWait runs flush once wait passed, unless the bridge closed by then. Close
+// waits for flushes that started.
+func (b *Bridge) afterWait(wait time.Duration, flush func()) *time.Timer {
+	return time.AfterFunc(wait, func() {
+		b.albumMu.Lock()
+		if b.closed {
+			b.albumMu.Unlock()
+			return
+		}
+		b.flushing.Add(1)
+		b.albumMu.Unlock()
+		defer b.flushing.Done()
+		flush()
+	})
+}
+
 // album collects the photos and videos of one WhatsApp album bound for one target.
 type album struct {
 	key   string // chat and album ID
@@ -71,21 +120,31 @@ func (b *Bridge) expectAlbum(ctx context.Context, chat types.JID, parent string,
 		clear(b.expected)
 	}
 	b.expected[key] = n
-	var full *album
+	var at []target
 	for t, a := range b.albums {
 		if a.key == key && n > 0 && len(a.items) >= n {
-			full = b.takeAlbum(t)
+			at = append(at, t)
 		}
 	}
 	b.albumMu.Unlock()
-	if full != nil {
-		b.sendAlbum(ctx, full)
+	for _, t := range at {
+		unlock := b.lockTarget(t)
+		b.albumMu.Lock()
+		var full *album
+		if a := b.albums[t]; a != nil && a.key == key {
+			full = b.takeAlbum(t)
+		}
+		b.albumMu.Unlock()
+		if full != nil {
+			b.sendAlbum(ctx, full)
+		}
+		unlock()
 	}
 }
 
 // addToAlbum holds an album photo or video until the album is complete: all
 // announced parts arrived, another message comes to the same target, no part came
-// for albumWait, or a history run ends.
+// for albumWait, or a history run ends. Callers hold the target's lock.
 func (b *Bridge) addToAlbum(ctx context.Context, chat types.JID, parent string, m mirrored) {
 	key, t := albumKey(chat, parent), targetOf(m.bot, m.out)
 	b.albumMu.Lock()
@@ -99,6 +158,7 @@ func (b *Bridge) addToAlbum(ctx context.Context, chat types.JID, parent string, 
 		b.albums[t] = a
 	}
 	a.items = append(a.items, m)
+	first := len(a.items) == 1
 	var full *album
 	if n := b.expected[key]; n > 0 && len(a.items) >= n {
 		full = b.takeAlbum(t)
@@ -106,28 +166,31 @@ func (b *Bridge) addToAlbum(ctx context.Context, chat types.JID, parent string, 
 		if a.timer != nil {
 			a.timer.Stop()
 		}
-		a.timer = time.AfterFunc(b.albumWait, func() {
-			lctx, done := later(ctx)
-			defer done()
-			b.flushAlbumAt(lctx, t)
+		held := a
+		a.timer = b.afterWait(b.albumWait, func() {
+			unlock := b.lockTarget(t)
+			defer unlock()
+			b.albumMu.Lock()
+			var due *album
+			if b.albums[t] == held { // not sent or replaced meanwhile
+				due = b.takeAlbum(t)
+			}
+			b.albumMu.Unlock()
+			if due != nil {
+				b.sendAlbum(context.WithoutCancel(ctx), due)
+			}
 		})
 	}
 	b.albumMu.Unlock()
 	if other != nil {
 		b.sendAlbum(ctx, other)
 	}
-	if len(a.items) == 1 && m.history {
+	if first && m.history {
 		b.markDay(ctx, m.bot, m.out, m.info.Timestamp.In(b.loc))
 	}
 	if full != nil {
 		b.sendAlbum(ctx, full)
 	}
-}
-
-// later is the context of an album sent when its timer fires: the handler that
-// queued it has returned by then, so only its values are kept.
-func later(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 }
 
 // takeAlbum removes the album held for t. Callers hold albumMu.
@@ -144,7 +207,7 @@ func (b *Bridge) takeAlbum(t target) *album {
 	return a
 }
 
-// flushAlbumAt sends the album held for t, if any.
+// flushAlbumAt sends the album held for t, if any. Callers hold the target's lock.
 func (b *Bridge) flushAlbumAt(ctx context.Context, t target) {
 	b.albumMu.Lock()
 	a := b.takeAlbum(t)
@@ -154,27 +217,55 @@ func (b *Bridge) flushAlbumAt(ctx context.Context, t target) {
 	}
 }
 
-// FlushAlbums sends every album still held, at the end of a history run.
+// FlushAlbums sends every WhatsApp album still held, at the end of a history run.
 func (b *Bridge) FlushAlbums(ctx context.Context) {
 	b.albumMu.Lock()
-	var all []*album
+	targets := make([]target, 0, len(b.albums))
 	for t := range b.albums {
-		all = append(all, b.takeAlbum(t))
+		targets = append(targets, t)
 	}
 	b.albumMu.Unlock()
-	for _, a := range all {
-		b.sendAlbum(ctx, a)
+	for _, t := range targets {
+		unlock := b.lockTarget(t)
+		b.flushAlbumAt(ctx, t)
+		unlock()
 	}
+}
+
+// Close sends the albums still held in both directions and waits for albums
+// being sent, so a shutdown loses no part. Albums queued afterwards are dropped.
+func (b *Bridge) Close(ctx context.Context) {
+	b.albumMu.Lock()
+	b.closed = true
+	if by, ok := ctx.Deadline(); ok {
+		b.closeBy = by
+	}
+	b.albumMu.Unlock()
+	b.FlushAlbums(ctx)
+	b.albumMu.Lock()
+	targets := make([]target, 0, len(b.tgAlbums))
+	for t := range b.tgAlbums {
+		targets = append(targets, t)
+	}
+	b.albumMu.Unlock()
+	for _, t := range targets {
+		unlock := b.lockTarget(t)
+		b.flushTelegramAlbum(ctx, t)
+		unlock()
+	}
+	b.flushing.Wait()
 }
 
 // sendAlbum sends the parts of an album as Telegram albums of up to ten. Only the
 // first part keeps the header and time stamp. When Telegram refuses an album, its
-// parts are sent one by one.
+// parts are sent one by one. Callers hold the target's lock.
 func (b *Bridge) sendAlbum(ctx context.Context, a *album) {
 	for start := 0; start < len(a.items); start += maxAlbum {
 		part := a.items[start:min(start+maxAlbum, len(a.items))]
 		if len(part) == 1 {
-			b.deliverOne(ctx, part[0])
+			pctx, done := b.fresh(ctx, partTimeout)
+			b.deliverOne(pctx, part[0])
+			done()
 			continue
 		}
 		outs := make([]Outgoing, len(part))
@@ -185,16 +276,27 @@ func (b *Bridge) sendAlbum(ctx context.Context, a *album) {
 			}
 		}
 		bot := part[0].bot
-		ids, err := bot.SendAlbum(ctx, outs)
-		if err != nil {
-			b.log.Warn("album not sent; sending its parts one by one", "chat", part[0].chat.User, "err", err)
-			for _, m := range part {
-				b.deliverOne(ctx, m)
+		actx, done := b.fresh(ctx, partTimeout*time.Duration(len(part)))
+		ids, err := bot.SendAlbum(actx, outs)
+		if err == nil {
+			for i, m := range part {
+				b.record(actx, bot, m, ids[i])
 			}
+			done()
 			continue
 		}
-		for i, m := range part {
-			b.record(ctx, bot, m, ids[i])
+		done()
+		b.log.Warn("album not sent; sending its parts one by one", "chat", part[0].chat.User, "err", err)
+		for _, m := range part {
+			pctx, done := b.fresh(ctx, partTimeout)
+			if m.out.Chat == b.overflow && b.overflow != 0 {
+				// An earlier part may have found the topic deleted and created a new one.
+				if thread, err := b.topic(pctx, m.chat, m.info); err == nil {
+					m.out.Thread = thread
+				}
+			}
+			b.deliverOne(pctx, m)
+			done()
 		}
 	}
 }
@@ -210,6 +312,7 @@ type telegramAlbum struct {
 
 // queueTelegramAlbum holds a photo or video of a Telegram album until no more
 // parts come for telegramAlbumWait or another message arrives in the chat.
+// Callers hold the target's lock.
 func (b *Bridge) queueTelegramAlbum(ctx context.Context, bot Telegram, to types.JID, in Incoming) {
 	t := target{bot: bot.ID(), chat: in.Chat, thread: in.Thread}
 	b.albumMu.Lock()
@@ -226,10 +329,19 @@ func (b *Bridge) queueTelegramAlbum(ctx context.Context, bot Telegram, to types.
 	if a.timer != nil {
 		a.timer.Stop()
 	}
-	a.timer = time.AfterFunc(b.telegramAlbumWait, func() {
-		lctx, done := later(ctx)
-		defer done()
-		b.flushTelegramAlbum(lctx, t)
+	held := a
+	a.timer = b.afterWait(b.telegramAlbumWait, func() {
+		unlock := b.lockTarget(t)
+		defer unlock()
+		b.albumMu.Lock()
+		var due *telegramAlbum
+		if b.tgAlbums[t] == held { // not sent or replaced meanwhile
+			due = b.takeTelegramAlbum(t)
+		}
+		b.albumMu.Unlock()
+		if due != nil {
+			b.sendTelegramAlbum(context.WithoutCancel(ctx), due)
+		}
 	})
 	b.albumMu.Unlock()
 	if other != nil {
@@ -248,7 +360,8 @@ func (b *Bridge) takeTelegramAlbum(t target) *telegramAlbum {
 	return a
 }
 
-// flushTelegramAlbum sends the Telegram album held for t, if any.
+// flushTelegramAlbum sends the Telegram album held for t, if any. Callers hold
+// the target's lock.
 func (b *Bridge) flushTelegramAlbum(ctx context.Context, t target) {
 	b.albumMu.Lock()
 	a := b.takeTelegramAlbum(t)
@@ -261,22 +374,27 @@ func (b *Bridge) flushTelegramAlbum(ctx context.Context, t target) {
 // sendTelegramAlbum sends a Telegram album to WhatsApp the way WhatsApp's own
 // apps do: an album message announcing the number of photos and videos, then
 // each part pointing at it. Problems are answered in Telegram, since the owner's
-// message was handled long before.
+// message was handled long before. Callers hold the target's lock.
 func (b *Bridge) sendTelegramAlbum(ctx context.Context, a *telegramAlbum) {
 	report := func(in Incoming, problem string) {
 		if problem == "" {
 			return
 		}
+		rctx, done := b.fresh(ctx, reportTimeout)
+		defer done()
 		out := Outgoing{Chat: in.Chat, Thread: in.Thread, ReplyTo: in.ID, Kind: KindText, Text: problem}
-		if _, err := a.bot.Send(ctx, out); err != nil {
+		if _, err := a.bot.Send(rctx, out); err != nil {
 			b.log.Warn("report album problem", "err", err)
 		}
 	}
 	if len(a.items) == 1 {
-		report(a.items[0], b.sendOne(ctx, a.bot, a.to, a.items[0], nil))
+		in := a.items[0]
+		pctx, done := b.fresh(ctx, partTimeout)
+		problem := b.sendOne(pctx, a.bot, a.to, in, b.quoteOf(pctx, a.bot, a.to, in))
+		done()
+		report(in, problem)
 		return
 	}
-	q := b.quoteOf(ctx, a.bot, a.to, a.items[0])
 	type part struct {
 		in  Incoming
 		msg *waE2E.Message
@@ -284,11 +402,13 @@ func (b *Bridge) sendTelegramAlbum(ctx context.Context, a *telegramAlbum) {
 	var parts []part
 	var images, videos uint32
 	for i, in := range a.items {
-		var pq *quote
+		pctx, done := b.fresh(ctx, partTimeout)
+		var q *quote
 		if i == 0 {
-			pq = q
+			q = b.quoteOf(pctx, a.bot, a.to, in)
 		}
-		msg, err := buildWA(ctx, b.wa, a.bot, in, pq)
+		msg, err := buildWA(pctx, b.wa, a.bot, in, q)
+		done()
 		if err != nil {
 			report(in, "⚠️ Not sent to WhatsApp: "+err.Error())
 			continue
@@ -306,7 +426,9 @@ func (b *Bridge) sendTelegramAlbum(ctx context.Context, a *telegramAlbum) {
 			AlbumMessage:       &waE2E.AlbumMessage{ExpectedImageCount: proto.Uint32(images), ExpectedVideoCount: proto.Uint32(videos)},
 			MessageContextInfo: &waE2E.MessageContextInfo{MessageSecret: secret()},
 		}
-		resp, err := b.sendWA(ctx, a.to, head)
+		hctx, done := b.fresh(ctx, partTimeout)
+		resp, err := b.sendWA(hctx, a.to, head)
+		done()
 		if err != nil {
 			b.log.Warn("album message not sent; sending its parts alone", "chat", a.to.User, "err", err)
 		} else {
@@ -326,10 +448,15 @@ func (b *Bridge) sendTelegramAlbum(ctx context.Context, a *telegramAlbum) {
 		if assoc != nil {
 			p.msg.MessageContextInfo = assoc()
 		}
-		report(p.in, b.sendBuilt(ctx, a.bot, a.to, p.in, p.msg))
+		pctx, done := b.fresh(ctx, partTimeout)
+		problem := b.sendBuilt(pctx, a.bot, a.to, p.in, p.msg)
+		done()
+		report(p.in, problem)
 	}
 	if b.markRd {
-		b.markRead(ctx, a.to.String())
+		mctx, done := b.fresh(ctx, reportTimeout)
+		b.markRead(mctx, a.to.String())
+		done()
 	}
 }
 

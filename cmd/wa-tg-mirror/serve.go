@@ -29,6 +29,9 @@ import (
 // waits Telegram demands when it limits the rate.
 const handleTimeout = 5 * time.Minute
 
+// closeTimeout bounds sending held albums at shutdown; Docker waits 45 s before killing.
+const closeTimeout = 30 * time.Second
+
 // heartbeatEvery is how often a connected bridge touches the heartbeat file.
 const heartbeatEvery = 30 * time.Second
 
@@ -161,6 +164,10 @@ func serve(ctx context.Context, args []string) error {
 		wg.Go(func() { beat(ctx, *heartbeat, cli.IsConnected) })
 	}
 	<-ctx.Done()
+	// Albums held for their remaining parts are sent before the clients close.
+	cctx, done := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+	b.Close(cctx)
+	done()
 	wg.Wait()
 	if cause := context.Cause(ctx); !errors.Is(cause, context.Canceled) {
 		return cause
