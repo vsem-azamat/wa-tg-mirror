@@ -39,6 +39,28 @@ func retry[T any](ctx context.Context, call func() (T, error)) (T, error) {
 	}
 }
 
+// networkAttempts bounds how often a call is tried when the connection fails.
+const networkAttempts = 4
+
+// retryNetwork runs call again when it fails without an answer from Telegram,
+// such as a reset connection, waiting pause, then twice as long each time.
+// Answers from Telegram, errors included, are returned at once.
+func retryNetwork[T any](ctx context.Context, pause time.Duration, call func() (T, error)) (T, error) {
+	for attempt := 1; ; attempt++ {
+		v, err := call()
+		var api *ta.Error
+		if err == nil || errors.As(err, &api) || attempt == networkAttempts {
+			return v, err
+		}
+		select {
+		case <-ctx.Done():
+			return v, ctx.Err()
+		case <-time.After(pause):
+		}
+		pause *= 2
+	}
+}
+
 // classify wraps Telegram errors the bridge reacts to in its own sentinels.
 func classify(err error) error {
 	var api *ta.Error
