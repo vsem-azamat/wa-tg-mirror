@@ -96,8 +96,9 @@ type Bridge struct {
 	tgAlbums          map[target]*telegramAlbum
 	sending           map[target]*sync.Mutex // see lockTarget
 	closed            bool                   // Close ran: timers send nothing more
-	closeBy           time.Time              // Close's deadline, zero before
-	flushing          sync.WaitGroup         // albums sent by timers
+	life              context.Context        // ends when Close's deadline passes
+	end               context.CancelFunc
+	flushing          sync.WaitGroup // albums sent by timers
 	albumWait         time.Duration
 	telegramAlbumWait time.Duration
 }
@@ -117,6 +118,7 @@ func New(log *slog.Logger, cfg *config.Config, wa WhatsApp, dir Directory, st *s
 		albumWait: albumWait, telegramAlbumWait: telegramAlbumWait,
 	}
 	b.online.window = onlineWindow
+	b.life, b.end = context.WithCancel(context.Background()) //nolint:gosec // Close calls end when its deadline passes
 	loc, err := time.LoadLocation(cfg.TimeZone)
 	if err != nil {
 		return nil, fmt.Errorf("time zone: %w", err)

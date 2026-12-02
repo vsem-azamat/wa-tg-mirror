@@ -75,15 +75,14 @@ func (b *Bridge) lockTarget(t target) func() {
 
 // fresh gives one step of an album its own time, whatever is left of the
 // handler's: an album is sent after the handler of its first part returned.
-// Once Close started, no step runs past Close's deadline.
+// Every step, also one already running, ends when Close's deadline passes.
 func (b *Bridge) fresh(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
-	b.albumMu.Lock()
-	by := b.closeBy
-	b.albumMu.Unlock()
-	if !by.IsZero() {
-		d = min(d, time.Until(by))
+	c, cancel := context.WithTimeout(context.WithoutCancel(ctx), d)
+	stop := context.AfterFunc(b.life, cancel)
+	return c, func() {
+		stop()
+		cancel()
 	}
-	return context.WithTimeout(context.WithoutCancel(ctx), d)
 }
 
 // afterWait runs flush once wait passed, unless the bridge closed by then. Close
@@ -107,6 +106,7 @@ type album struct {
 	key   string // chat and album ID
 	items []mirrored
 	timer *time.Timer
+	gen   int // counts the timers armed, so a stale one sends nothing
 }
 
 func albumKey(chat types.JID, parent string) string { return chat.String() + "/" + parent }
@@ -166,13 +166,14 @@ func (b *Bridge) addToAlbum(ctx context.Context, chat types.JID, parent string, 
 		if a.timer != nil {
 			a.timer.Stop()
 		}
-		held := a
+		a.gen++
+		held, gen := a, a.gen
 		a.timer = b.afterWait(b.albumWait, func() {
 			unlock := b.lockTarget(t)
 			defer unlock()
 			b.albumMu.Lock()
 			var due *album
-			if b.albums[t] == held { // not sent or replaced meanwhile
+			if b.albums[t] == held && held.gen == gen { // not sent, replaced or re-armed meanwhile
 				due = b.takeAlbum(t)
 			}
 			b.albumMu.Unlock()
@@ -237,10 +238,9 @@ func (b *Bridge) FlushAlbums(ctx context.Context) {
 func (b *Bridge) Close(ctx context.Context) {
 	b.albumMu.Lock()
 	b.closed = true
-	if by, ok := ctx.Deadline(); ok {
-		b.closeBy = by
-	}
 	b.albumMu.Unlock()
+	stop := context.AfterFunc(ctx, b.end)
+	defer stop()
 	b.FlushAlbums(ctx)
 	b.albumMu.Lock()
 	targets := make([]target, 0, len(b.tgAlbums))
@@ -308,6 +308,7 @@ type telegramAlbum struct {
 	to    types.JID
 	items []Incoming
 	timer *time.Timer
+	gen   int // counts the timers armed, so a stale one sends nothing
 }
 
 // queueTelegramAlbum holds a photo or video of a Telegram album until no more
@@ -329,13 +330,14 @@ func (b *Bridge) queueTelegramAlbum(ctx context.Context, bot Telegram, to types.
 	if a.timer != nil {
 		a.timer.Stop()
 	}
-	held := a
+	a.gen++
+	held, gen := a, a.gen
 	a.timer = b.afterWait(b.telegramAlbumWait, func() {
 		unlock := b.lockTarget(t)
 		defer unlock()
 		b.albumMu.Lock()
 		var due *telegramAlbum
-		if b.tgAlbums[t] == held { // not sent or replaced meanwhile
+		if b.tgAlbums[t] == held && held.gen == gen { // not sent, replaced or re-armed meanwhile
 			due = b.takeTelegramAlbum(t)
 		}
 		b.albumMu.Unlock()
