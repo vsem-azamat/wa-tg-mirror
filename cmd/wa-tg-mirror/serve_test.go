@@ -10,6 +10,7 @@ import (
 	"time"
 
 	wastore "go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/types/events"
 
 	"github.com/vsem-azamat/wa-tg-mirror/internal/wa"
 )
@@ -147,5 +148,22 @@ func TestConnectUntilLinkedGivesUpOnDeletedDevice(t *testing.T) {
 	}
 	if c.calls != 1 {
 		t.Errorf("calls = %d, want 1", c.calls)
+	}
+}
+
+func TestLogoutReason(t *testing.T) {
+	cases := []struct {
+		name string
+		evt  events.LoggedOut
+		want string
+	}{
+		{"stream error", events.LoggedOut{OnConnect: false, Reason: events.ConnectFailureLoggedOut}, "the linked device was removed (stream error 401 device_removed)"},
+		{"connect failure", events.LoggedOut{OnConnect: true, Reason: events.ConnectFailureMainDeviceGone}, "WhatsApp refused the connection (403: primary device was logged out); the account may be locked or banned"},
+		{"logged out elsewhere", events.LoggedOut{OnConnect: true, Reason: events.ConnectFailureLoggedOut}, "WhatsApp refused the connection (401: logged out from another device)"},
+	}
+	for _, c := range cases {
+		if got := logoutReason(&c.evt); got != c.want {
+			t.Errorf("%s: logoutReason() = %q, want %q", c.name, got, c.want)
+		}
 	}
 }
