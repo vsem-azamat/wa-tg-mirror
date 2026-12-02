@@ -101,6 +101,7 @@ type Bridge struct {
 	flushing          sync.WaitGroup // albums sent by timers
 	albumWait         time.Duration
 	telegramAlbumWait time.Duration
+	albumCountedWait  time.Duration
 }
 
 // New builds a bridge. bots maps each person's phone to their bot.
@@ -115,7 +116,7 @@ func New(log *slog.Logger, cfg *config.Config, wa WhatsApp, dir Directory, st *s
 		lives: map[string]time.Time{}, typing: map[typingKey]*typer{},
 		albums: map[target]*album{}, expected: map[string]int{}, tgAlbums: map[target]*telegramAlbum{},
 		sending:   map[target]*sync.Mutex{},
-		albumWait: albumWait, telegramAlbumWait: telegramAlbumWait,
+		albumWait: albumWait, telegramAlbumWait: telegramAlbumWait, albumCountedWait: albumCountedWait,
 	}
 	b.online.window = onlineWindow
 	b.life, b.end = context.WithCancel(context.Background()) //nolint:gosec // Close calls end when its deadline passes

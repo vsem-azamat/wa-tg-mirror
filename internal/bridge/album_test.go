@@ -245,3 +245,65 @@ func TestLonePartOfATelegramAlbumKeepsItsReply(t *testing.T) {
 		t.Fatalf("sent %v", f.wa.sent)
 	}
 }
+
+func TestReactionAndEditOfAHeldPartSendTheAlbumFirst(t *testing.T) {
+	f := newFixture(t)
+	a := pn(alicePhone)
+	g, _ := types.ParseJID(groupJID)
+	s := pn(strangerPN)
+	f.b.HandleWhatsApp(t.Context(), waAlbumPhoto("P1", "", g, s))
+	f.b.HandleWhatsApp(t.Context(), waAlbumPhoto("P2", "", g, s))
+	react := waText("X1", "", g, a, false)
+	react.Message = &waE2E.Message{ReactionMessage: &waE2E.ReactionMessage{
+		Key: &waCommon.MessageKey{ID: proto.String("P2")}, Text: proto.String("❤️"),
+	}}
+	f.b.HandleWhatsApp(t.Context(), react)
+	if len(f.service.albums) != 1 || len(f.alice.reacted) != 1 || f.alice.reacted[0] != "2:❤️" {
+		t.Fatalf("albums %v, reactions %v", f.service.albums, f.alice.reacted)
+	}
+
+	f.b.HandleWhatsApp(t.Context(), waAlbumPhoto("Q1", "", a, a))
+	f.b.HandleWhatsApp(t.Context(), waAlbumPhoto("Q2", "", a, a))
+	f.b.HandleWhatsApp(t.Context(), protocol("E1", waE2E.ProtocolMessage_MESSAGE_EDIT, "Q1", a, a,
+		&waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String("fixed")}}))
+	if len(f.alice.albums) != 1 || len(f.alice.edits) != 1 {
+		t.Fatalf("albums %v, edits %+v", f.alice.albums, f.alice.edits)
+	}
+}
+
+func TestAnnouncedAlbumWaitsLongerForSlowParts(t *testing.T) {
+	f := newFixture(t)
+	f.b.albumWait, f.b.albumCountedWait = 10*time.Millisecond, time.Hour
+	a := pn(alicePhone)
+	f.b.HandleWhatsApp(t.Context(), waAlbum("AL", 3, a, a))
+	f.b.HandleWhatsApp(t.Context(), waAlbumPhoto("P1", "", a, a))
+	f.b.HandleWhatsApp(t.Context(), waAlbumPhoto("P2", "", a, a))
+	time.Sleep(50 * time.Millisecond)
+	f.alice.mu.Lock()
+	early := len(f.alice.out)
+	f.alice.mu.Unlock()
+	if early != 0 {
+		t.Fatal("an announced album must not go out half full after the short wait")
+	}
+	f.b.HandleWhatsApp(t.Context(), waAlbumPhoto("P3", "", a, a))
+	if len(f.alice.albums) != 1 || f.alice.albums[0] != 3 {
+		t.Fatalf("albums %v", f.alice.albums)
+	}
+}
+
+func TestDeletedHeldPartIsNeverPosted(t *testing.T) {
+	f := newFixture(t)
+	a := pn(alicePhone)
+	for _, id := range []string{"P1", "P2", "P3"} {
+		f.b.HandleWhatsApp(t.Context(), waAlbumPhoto(id, id, a, a))
+	}
+	f.b.HandleWhatsApp(t.Context(), protocol("R1", waE2E.ProtocolMessage_REVOKE, "P2", a, a, nil))
+	f.b.FlushAlbums(t.Context())
+	var texts []string
+	for _, o := range f.alice.out {
+		texts = append(texts, o.Text)
+	}
+	if strings.Join(texts, ",") != "P1,P3" || len(f.alice.deleted) != 0 {
+		t.Fatalf("sent %v, deleted %v", texts, f.alice.deleted)
+	}
+}
