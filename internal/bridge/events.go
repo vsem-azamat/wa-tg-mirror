@@ -30,6 +30,7 @@ func (b *Bridge) handleProtocol(ctx context.Context, chat, sender types.JID, inf
 		return false
 	}
 	target := pm.GetKey().GetID()
+	b.flushHolding(ctx, chat, target)
 	switch pm.GetType() {
 	case waE2E.ProtocolMessage_REVOKE:
 		b.revoked(ctx, chat, target)
@@ -149,6 +150,7 @@ func (b *Bridge) reacted(ctx context.Context, chat, sender types.JID, info types
 	if info.IsFromMe {
 		return // the owner's reactions from the phone have no bot to show them
 	}
+	b.flushHolding(ctx, chat, r.GetKey().GetID())
 	links, err := b.store.LinksOf(ctx, chat.String(), r.GetKey().GetID())
 	if err != nil {
 		b.log.Error("find reacted message", "err", err)

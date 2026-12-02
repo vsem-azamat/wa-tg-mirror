@@ -20,6 +20,8 @@ const (
 	// telegramAlbumWait is how long an album from Telegram waits for more of its
 	// parts; Telegram delivers them as separate updates in quick succession.
 	telegramAlbumWait = 1500 * time.Millisecond
+	// albumCountedWait replaces albumWait once WhatsApp announced how many parts follow.
+	albumCountedWait = 30 * time.Second
 	// maxAlbum is the most photos and videos Telegram puts in one album.
 	maxAlbum = 10
 	// maxExpected bounds the remembered album sizes whose photos never came.
@@ -166,9 +168,14 @@ func (b *Bridge) addToAlbum(ctx context.Context, chat types.JID, parent string, 
 		if a.timer != nil {
 			a.timer.Stop()
 		}
+		wait := b.albumWait
+		if b.expected[key] > 0 {
+			// The remaining parts are known to come; a large video may take a while to download.
+			wait = b.albumCountedWait
+		}
 		a.gen++
 		held, gen := a, a.gen
-		a.timer = b.afterWait(b.albumWait, func() {
+		a.timer = b.afterWait(wait, func() {
 			unlock := b.lockTarget(t)
 			defer unlock()
 			b.albumMu.Lock()
@@ -191,6 +198,37 @@ func (b *Bridge) addToAlbum(ctx context.Context, chat types.JID, parent string, 
 	}
 	if full != nil {
 		b.sendAlbum(ctx, full)
+	}
+}
+
+// flushHolding sends a held album that contains message id of chat, so an edit,
+// deletion or reaction of one of its photos finds the Telegram copy.
+func (b *Bridge) flushHolding(ctx context.Context, chat types.JID, id types.MessageID) {
+	b.albumMu.Lock()
+	var at []target
+	keys := map[target]string{}
+	for t, a := range b.albums {
+		for _, m := range a.items {
+			if m.chat == chat && m.info.ID == id {
+				at = append(at, t)
+				keys[t] = a.key
+				break
+			}
+		}
+	}
+	b.albumMu.Unlock()
+	for _, t := range at {
+		unlock := b.lockTarget(t)
+		b.albumMu.Lock()
+		var held *album
+		if a := b.albums[t]; a != nil && a.key == keys[t] {
+			held = b.takeAlbum(t)
+		}
+		b.albumMu.Unlock()
+		if held != nil {
+			b.sendAlbum(ctx, held)
+		}
+		unlock()
 	}
 }
 
