@@ -1,6 +1,7 @@
 package tg
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -161,5 +162,18 @@ func TestRetryNetworkGivesUpOnAPIErrorsAndAfterMaxAttempts(t *testing.T) {
 	})
 	if err == nil || calls != networkAttempts {
 		t.Fatalf("network error: %v after %d calls; want an error after %d", err, calls, networkAttempts)
+	}
+}
+
+func TestRetryNetworkStopsWhenCancelledDuringPause(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	calls := 0
+	_, err := retryNetwork(ctx, time.Hour, func() (int, error) {
+		calls++
+		cancel()
+		return 0, errors.New("connection reset by peer")
+	})
+	if !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatalf("%v after %d calls; want context.Canceled after 1", err, calls)
 	}
 }
