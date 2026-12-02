@@ -159,6 +159,7 @@ func postBatch(ctx context.Context, log *slog.Logger, rt *runtime, hist *history
 			log.Info("history progress", "done", i+1, "of", len(msgs))
 		}
 	}
+	rt.bridge.FlushAlbums(ctx)
 	return len(msgs), nil
 }
 

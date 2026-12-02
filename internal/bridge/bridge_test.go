@@ -154,6 +154,7 @@ type fakeBot struct {
 	deleted []int
 	reacted []string // "msg:emoji"
 	typed   []string // "chat/thread/typing" or ".../voice"
+	albums  []int    // sizes of the albums sent
 }
 
 func (b *fakeBot) Typing(_ context.Context, chat int64, thread int, voice bool) error {
@@ -202,6 +203,20 @@ func (b *fakeBot) Send(_ context.Context, out Outgoing) (int, error) {
 	b.nextID++
 	b.out = append(b.out, out)
 	return b.nextID, nil
+}
+
+// SendAlbum records the album size and its parts as sent messages.
+func (b *fakeBot) SendAlbum(_ context.Context, outs []Outgoing) ([]int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.albums = append(b.albums, len(outs))
+	ids := make([]int, len(outs))
+	for i, out := range outs {
+		b.nextID++
+		b.out = append(b.out, out)
+		ids[i] = b.nextID
+	}
+	return ids, nil
 }
 
 func (b *fakeBot) Download(context.Context, string) ([]byte, error) { return []byte("img"), nil }

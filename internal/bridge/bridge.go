@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 
@@ -87,6 +88,14 @@ type Bridge struct {
 	online   online
 	typingMu sync.Mutex
 	typing   map[typingKey]*typer
+
+	// albumMu guards the albums held until all their parts arrived.
+	albumMu           sync.Mutex
+	albums            map[target]*album
+	expected          map[string]int // album key → announced number of parts
+	tgAlbums          map[target]*telegramAlbum
+	albumWait         time.Duration
+	telegramAlbumWait time.Duration
 }
 
 // New builds a bridge. bots maps each person's phone to their bot.
@@ -99,6 +108,8 @@ func New(log *slog.Logger, cfg *config.Config, wa WhatsApp, dir Directory, st *s
 		byTGChat: map[int64]*group{}, ignored: map[string]bool{}, sent: map[types.MessageID]bool{},
 		unread: map[string][]pending{}, notified: map[int64]bool{}, lastDay: map[string]string{},
 		lives: map[string]time.Time{}, typing: map[typingKey]*typer{},
+		albums: map[target]*album{}, expected: map[string]int{}, tgAlbums: map[target]*telegramAlbum{},
+		albumWait: albumWait, telegramAlbumWait: telegramAlbumWait,
 	}
 	b.online.window = onlineWindow
 	loc, err := time.LoadLocation(cfg.TimeZone)
@@ -198,6 +209,10 @@ func (b *Bridge) mirror(ctx context.Context, evt *events.Message, history bool) 
 			return false
 		}
 	}
+	if a := evt.Message.GetAlbumMessage(); a != nil {
+		b.expectAlbum(ctx, chat, info.ID, int(a.GetExpectedImageCount()+a.GetExpectedVideoCount()))
+		return false
+	}
 	c := describeWA(evt.Message)
 	if c.skip {
 		return false
@@ -221,11 +236,6 @@ func (b *Bridge) mirror(ctx context.Context, evt *events.Message, history bool) 
 	if !history {
 		b.stopTyping(typingKey{bot: bot.ID(), chat: out.Chat, thread: out.Thread})
 	}
-	if history {
-		at := info.Timestamp.In(b.loc)
-		out.Stamp = at.Format("02.01 15:04")
-		b.markDay(ctx, bot, out, at)
-	}
 	if c.quoted != "" {
 		if id, err := b.store.ByWhatsApp(ctx, chat.String(), c.quoted, bot.ID(), out.Chat); err == nil {
 			out.ReplyTo = id
@@ -236,30 +246,64 @@ func (b *Bridge) mirror(ctx context.Context, evt *events.Message, history bool) 
 		out.Kind, out.Data = KindText, nil
 		out.Text = fmt.Sprintf("[%s could not be downloaded]\n%s", kindName(c.kind), c.text)
 	}
-	bot, msgID, pollID, err := b.deliver(ctx, bot, chat, sender, info, out)
+	if history {
+		out.Stamp = info.Timestamp.In(b.loc).Format("02.01 15:04")
+	}
+	item := mirrored{bot: bot, out: out, chat: chat, sender: sender, info: info, text: c.text, poll: c.poll, history: history}
+	if parent := albumParent(evt); parent != "" && albumKind(out.Kind) {
+		b.addToAlbum(ctx, chat, parent, item)
+		return true
+	}
+	b.flushAlbumAt(ctx, targetOf(bot, out))
+	if history {
+		b.markDay(ctx, bot, out, info.Timestamp.In(b.loc))
+	}
+	return b.deliverOne(ctx, item)
+}
+
+// mirrored is a WhatsApp message ready to be sent to Telegram.
+type mirrored struct {
+	bot     Telegram
+	out     Outgoing
+	chat    types.JID
+	sender  types.JID
+	info    types.MessageInfo
+	text    string
+	poll    *Poll
+	history bool
+}
+
+// deliverOne sends one message and records it.
+func (b *Bridge) deliverOne(ctx context.Context, m mirrored) bool {
+	bot, msgID, pollID, err := b.deliver(ctx, m.bot, m.chat, m.sender, m.info, m.out)
 	if err != nil {
-		b.log.Error("send to Telegram", "chat", chat.User, "kind", kindName(out.Kind), "err", err)
+		b.log.Error("send to Telegram", "chat", m.chat.User, "kind", kindName(m.out.Kind), "err", err)
 		return false
 	}
-	if c.poll != nil {
+	if m.poll != nil {
 		ref := store.PollRef{
-			WAChat: chat.String(), WAID: info.ID, WASender: info.Sender.ToNonAD().String(), Options: c.poll.Options, TGPoll: pollID,
+			WAChat: m.chat.String(), WAID: m.info.ID, WASender: m.info.Sender.ToNonAD().String(), Options: m.poll.Options, TGPoll: pollID,
 		}
 		if err := b.store.PutPoll(ctx, ref); err != nil {
 			b.log.Error("store poll", "err", err)
 		}
 	}
+	b.record(ctx, bot, m, msgID)
+	return true
+}
+
+// record links a mirrored message to its Telegram copy and queues it to be marked read.
+func (b *Bridge) record(ctx context.Context, bot Telegram, m mirrored, msgID int) {
 	link := store.Link{
-		Bot: bot.ID(), TGChat: out.Chat, TGMsg: msgID, WAChat: chat.String(), WAID: info.ID,
-		WASender: info.Sender.ToNonAD().String(), Text: truncate(c.text, quoteLen), SenderBot: bot.ID(),
+		Bot: bot.ID(), TGChat: m.out.Chat, TGMsg: msgID, WAChat: m.chat.String(), WAID: m.info.ID,
+		WASender: m.info.Sender.ToNonAD().String(), Text: truncate(m.text, quoteLen), SenderBot: bot.ID(),
 	}
 	if err := b.store.PutLink(ctx, link); err != nil {
 		b.log.Error("store link", "err", err)
 	}
-	if !info.IsFromMe && !history {
-		b.addUnread(chat.String(), pending{id: info.ID, chat: info.Chat, sender: info.Sender, at: info.Timestamp})
+	if !m.info.IsFromMe && !m.history {
+		b.addUnread(m.chat.String(), pending{id: m.info.ID, chat: m.info.Chat, sender: m.info.Sender, at: m.info.Timestamp})
 	}
-	return true
 }
 
 // liveWindow is how long a live location counts as the same share; WhatsApp shares
@@ -497,41 +541,65 @@ func (b *Bridge) HandleTelegram(ctx context.Context, bot Telegram, in Incoming) 
 		}
 		return "⚠️ Messages that start with / are bot commands and are not sent to WhatsApp. Reply /del to your message to delete it there."
 	}
-	target, ok, problem := b.target(ctx, bot, in)
+	to, ok, problem := b.target(ctx, bot, in)
 	if !ok {
 		return problem
 	}
-	var q *quote
-	if in.ReplyTo != 0 {
-		if l, err := b.store.ByTelegram(ctx, bot.ID(), in.Chat, in.ReplyTo); err == nil && l.WAChat == target.String() {
-			q = &quote{id: l.WAID, sender: l.WASender, text: l.Text}
-		}
+	if in.MediaGroup != "" && albumKind(in.Kind) && in.File != nil {
+		b.queueTelegramAlbum(ctx, bot, to, in)
+		return ""
 	}
+	b.flushTelegramAlbum(ctx, target{bot: bot.ID(), chat: in.Chat, thread: in.Thread})
+	return b.sendOne(ctx, bot, to, in, b.quoteOf(ctx, bot, to, in))
+}
+
+// quoteOf returns the WhatsApp message a Telegram reply points at, or nil.
+func (b *Bridge) quoteOf(ctx context.Context, bot Telegram, to types.JID, in Incoming) *quote {
+	if in.ReplyTo == 0 {
+		return nil
+	}
+	l, err := b.store.ByTelegram(ctx, bot.ID(), in.Chat, in.ReplyTo)
+	if err != nil || l.WAChat != to.String() {
+		return nil
+	}
+	return &quote{id: l.WAID, sender: l.WASender, text: l.Text}
+}
+
+// sendOne sends one Telegram message to WhatsApp and returns a problem to show the owner.
+func (b *Bridge) sendOne(ctx context.Context, bot Telegram, to types.JID, in Incoming, q *quote) string {
 	msg, err := buildWA(ctx, b.wa, bot, in, q)
 	if err != nil {
 		return "⚠️ Not sent to WhatsApp: " + err.Error()
 	}
-	resp, err := b.sendWA(ctx, target, msg)
+	if problem := b.sendBuilt(ctx, bot, to, in, msg); problem != "" {
+		return problem
+	}
+	if b.markRd {
+		b.markRead(ctx, to.String())
+	}
+	return ""
+}
+
+// sendBuilt sends msg, built from in, and links the two.
+func (b *Bridge) sendBuilt(ctx context.Context, bot Telegram, to types.JID, in Incoming, msg *waE2E.Message) string {
+	resp, err := b.sendWA(ctx, to, msg)
 	if err != nil {
-		b.log.Error("send to WhatsApp", "chat", target.User, "err", err)
+		b.log.Error("send to WhatsApp", "chat", to.User, "err", err)
 		return "⚠️ Not sent to WhatsApp: " + err.Error()
 	}
 	b.rememberSent(resp.ID)
 	if in.Poll != nil {
-		ref := store.PollRef{WAChat: target.String(), WAID: resp.ID, WASender: b.dir.Own().String(), Options: in.Poll.Options}
+		ref := store.PollRef{WAChat: to.String(), WAID: resp.ID, WASender: b.dir.Own().String(), Options: in.Poll.Options}
 		if err := b.store.PutPoll(ctx, ref); err != nil {
 			b.log.Error("store poll", "err", err)
 		}
 	}
 	link := store.Link{
-		Bot: bot.ID(), TGChat: in.Chat, TGMsg: in.ID, WAChat: target.String(), WAID: resp.ID,
+		Bot: bot.ID(), TGChat: in.Chat, TGMsg: in.ID, WAChat: to.String(), WAID: resp.ID,
 		WASender: b.dir.Own().String(), Text: truncate(in.Text, quoteLen),
 	}
 	if err := b.store.PutLink(ctx, link); err != nil {
 		b.log.Error("store link", "err", err)
-	}
-	if b.markRd {
-		b.markRead(ctx, target.String())
 	}
 	return ""
 }

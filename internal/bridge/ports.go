@@ -116,6 +116,8 @@ type Telegram interface {
 	ID() int64
 	// Send sends out and returns the ID of the first message it produced.
 	Send(ctx context.Context, out Outgoing) (int, error)
+	// SendAlbum sends two to ten photos and videos as one album and returns their message IDs.
+	SendAlbum(ctx context.Context, outs []Outgoing) ([]int, error)
 	// Download fetches a file the owner sent.
 	Download(ctx context.Context, fileID string) ([]byte, error)
 	// CreateTopic creates a forum topic and returns its thread ID.
@@ -185,6 +187,8 @@ type Incoming struct {
 	Service bool
 	// Command is the name of a bot command such as "start"; commands are not sent on.
 	Command string
+	// MediaGroup is set on the parts of an album; they arrive as separate messages.
+	MediaGroup string
 }
 
 // Errors a Telegram implementation reports so the bridge can recover.

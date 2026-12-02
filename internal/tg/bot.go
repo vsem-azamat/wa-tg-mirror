@@ -241,6 +241,50 @@ func (b *Bot) sendMediaOnce(ctx context.Context, out bridge.Outgoing, caption st
 	return nil, fmt.Errorf("unknown kind %d", out.Kind)
 }
 
+// SendAlbum sends photos and videos as one album, each with its own caption; the
+// header and time stamp of the first become part of its caption. A caption too
+// long for Telegram fails the album, so the bridge sends the parts one by one.
+func (b *Bot) SendAlbum(ctx context.Context, outs []bridge.Outgoing) ([]int, error) {
+	if len(outs) < 2 || len(outs) > 10 {
+		return nil, fmt.Errorf("an album holds 2 to 10 parts, not %d", len(outs))
+	}
+	captions := make([]string, len(outs))
+	for i, out := range outs {
+		if out.Kind != bridge.KindPhoto && out.Kind != bridge.KindVideo {
+			return nil, fmt.Errorf("an album holds photos and videos, not kind %d", out.Kind)
+		}
+		captions[i] = compose(fullHeader(out), out.Text)
+		if len([]rune(captions[i])) > captionLimit {
+			return nil, errors.New("caption too long for an album")
+		}
+	}
+	msgs, err := retry(ctx, func() ([]telego.Message, error) {
+		media := make([]telego.InputMedia, len(outs))
+		for i, out := range outs {
+			file := tu.FileFromReader(bytes.NewReader(out.Data), fileName(out))
+			if out.Kind == bridge.KindPhoto {
+				media[i] = &telego.InputMediaPhoto{Type: telego.MediaTypePhoto, Media: file, Caption: captions[i], ParseMode: telego.ModeHTML}
+			} else {
+				media[i] = &telego.InputMediaVideo{Type: telego.MediaTypeVideo, Media: file, Caption: captions[i], ParseMode: telego.ModeHTML}
+			}
+		}
+		return b.api.SendMediaGroup(ctx, &telego.SendMediaGroupParams{
+			ChatID: tu.ID(outs[0].Chat), MessageThreadID: outs[0].Thread, Media: media, ReplyParameters: replyTo(outs[0].ReplyTo),
+		})
+	})
+	if err != nil {
+		return nil, fmt.Errorf("send album: %w", err)
+	}
+	if len(msgs) != len(outs) {
+		return nil, fmt.Errorf("album of %d parts came back as %d messages", len(outs), len(msgs))
+	}
+	ids := make([]int, len(msgs))
+	for i, m := range msgs {
+		ids[i] = m.MessageID
+	}
+	return ids, nil
+}
+
 func fileName(out bridge.Outgoing) string {
 	if out.FileName != "" {
 		return out.FileName
@@ -492,6 +536,7 @@ func ToIncoming(m *telego.Message) bridge.Incoming {
 	if m.Caption != "" {
 		in.Text = m.Caption
 	}
+	in.MediaGroup = m.MediaGroupID
 	for _, e := range m.Entities {
 		if e.Type == telego.EntityTypeBotCommand && e.Offset == 0 {
 			// A command to the bot itself, such as /start, is never a message for WhatsApp.
